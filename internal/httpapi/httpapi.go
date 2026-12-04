@@ -89,6 +89,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/auth/oidc", s.oidcAuth)
 	mux.HandleFunc("GET /api/v1/auth/oidc/config", s.oidcConfig)
 	mux.HandleFunc("POST /api/v1/auth/external-binding-codes", s.issueExternalBindingCode)
+	mux.HandleFunc("GET /api/v1/auth/session", s.currentSession)
 	mux.HandleFunc("DELETE /api/v1/auth/session", s.logout)
 	mux.HandleFunc("GET /api/v1/integrations", s.listIntegrations)
 	mux.HandleFunc("POST /api/v1/integrations", s.createIntegration)
@@ -168,6 +169,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/playlists/{id}/items/{ord}", s.deletePlaylistItem)
 	mux.HandleFunc("PATCH /api/v1/playlists/{id}/items/{ord}", s.movePlaylistItem)
 	mux.HandleFunc("POST /api/v1/playlists/import", s.importPlaylist)
+	mux.HandleFunc("POST /api/v1/stream-tickets", s.trackStreamTicket)
 	mux.HandleFunc("GET /stream/v1/{ref}", s.stream)
 	mux.HandleFunc("GET /api/v1/cover/{ref}", s.cover)
 	mux.HandleFunc("GET /api/v1/cover/ext/{token}", s.coverExt)
@@ -291,6 +293,16 @@ func (s *Server) guestAuth(w http.ResponseWriter, r *http.Request) {
 	}
 	auth.LogAdminGrant(id, "guest-password", r.RemoteAddr)
 	writeJSON(w, http.StatusOK, map[string]any{"identity": id, "session_token": token})
+}
+
+func (s *Server) currentSession(w http.ResponseWriter, r *http.Request) {
+	id, err := s.authenticate(r)
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "unauthorized", "login first")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{"identity": id})
 }
 
 // oidcConfig 公开 OIDC 客户端配置（issuer/client_id 本就是公开值，

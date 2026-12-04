@@ -1,10 +1,12 @@
 package httpapi
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -230,4 +232,96 @@ func (s *Server) lyrics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, l)
+}
+
+// trackStreamTicket 为任意有效曲目签发短期拉流票据，供非房间播放客户端
+// （如将 Yuzu 作为云曲库的本地播放器插件）直接拉取 /stream/v1/{ref}。
+func (s *Server) trackStreamTicket(w http.ResponseWriter, r *http.Request) {
+	identity, ok := s.requireRole(w, r, auth.RoleRequester)
+	if !ok {
+		return
+	}
+	var body struct {
+		TrackRef string `json:"track_ref"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_request", "invalid json")
+		return
+	}
+	ref := provider.TrackRef(strings.TrimSpace(body.TrackRef))
+	if ref == "" {
+		writeErr(w, http.StatusBadRequest, "bad_request", "track_ref required")
+		return
+	}
+	p, _, err := s.reg.ForRef(ref)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+
+	var (
+		format      string
+		sizeBytes   int64
+		bitrateKbps int
+		durationMs  int64
+	)
+	if row, err := s.st.GetCacheRow(r.Context(), ref.String()); err == nil {
+		format = normalizeAudioFormat(filepath.Ext(row.FilePath))
+		sizeBytes = row.SizeBytes
+	}
+	if format == "" {
+		loc, err := p.Resolve(r.Context(), ref)
+		if err != nil {
+			s.providerError(w, r, "resolve track stream", err)
+			return
+		}
+		format = normalizeAudioFormat(loc.Format)
+		if format == "" && loc.IsFile() {
+			format = normalizeAudioFormat(filepath.Ext(loc.FilePath()))
+		}
+		if format == "" && loc.URL != "" {
+			if u, parseErr := url.Parse(loc.URL); parseErr == nil {
+				format = normalizeAudioFormat(filepath.Ext(u.Path))
+			}
+		}
+		if sizeBytes == 0 {
+			sizeBytes = loc.SizeBytes
+		}
+		bitrateKbps = loc.BitrateKbps
+		durationMs = loc.DurationMs
+	}
+
+	issued := s.authm.IssueTicket(identity.ID, ref.String())
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, struct {
+		TrackRef    string `json:"track_ref"`
+		StreamURL   string `json:"stream_url"`
+		Format      string `json:"format,omitempty"`
+		SizeBytes   int64  `json:"size_bytes,omitempty"`
+		BitrateKbps int    `json:"bitrate_kbps,omitempty"`
+		DurationMs  int64  `json:"duration_ms,omitempty"`
+		ExpiresAt   int64  `json:"expires_at"`
+	}{
+		TrackRef:    ref.String(),
+		StreamURL:   "/stream/v1/" + url.PathEscape(ref.String()) + "?ticket=" + issued.Token,
+		Format:      format,
+		SizeBytes:   sizeBytes,
+		BitrateKbps: bitrateKbps,
+		DurationMs:  durationMs,
+		ExpiresAt:   issued.ExpiresAt.UnixMilli(),
+	})
+}
+
+func normalizeAudioFormat(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(raw, ".")))
+	switch s {
+	case "mp3", "flac", "ogg", "wav", "m4a", "aac":
+		return s
+	case "oga", "opus":
+		return "ogg"
+	case "mp4", "alac":
+		return "m4a"
+	default:
+		return ""
+	}
 }
