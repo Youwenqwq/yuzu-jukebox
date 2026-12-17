@@ -477,10 +477,13 @@ NCM 的 `MUSIC_U` 凭据是服务端级单例，不是每个 Principal 各持一
 | `queue.patch` | 待播队列逻辑变更 | 从 `base_revision` 到 `revision` 的原子 ops；按 `part/done` 分块 |
 | `listeners.changed` | 听众进出 | `{"listeners": [...]}` |
 | `radio.changed` | 电台开启/停止/新听众进房 | `{"radio": null | {...}}` |
+| `lyrics.changed` | 非原生曲目的歌词映射被创建/修改/删除（6.2.5 的 `PUT`/`DELETE /api/v1/lyrics` 成功） | `{"track_ref", "updated_at"}`；仅当房间当前正播放该曲目时推送给该房间的 `InterestPlayback` 订阅者 |
 
 **请求-响应匹配**：请求的 `ack`/`error` 回带触发请求的 `ref`；状态广播与 `queue.snapshot`/`queue.patch` 不带 `ref`。客户端 MUST 用 `ref` 路由响应，并独立按 `type` 处理队列组装。player plane 的异步 `player.command` 是独立的无 `ref` 服务端推送（见 4.8）。
 
 **关键设计：`playback.changed` 永远携带完整 playback 对象。** 客户端无需区分事件原因，统一按"以最新状态重算 should_be"处理。新增听众也凭此一次性对齐。
+
+**`lyrics.changed` 只在房间正在播放该曲目时推送**：服务端在 REST 歌词写操作成功后，找到 `playback.current.track_ref` 等于被修改曲目的房间，向其全部 `InterestPlayback` 订阅者广播一次；其它房间与未订阅播放状态的客户端不会收到。事件只携带 `track_ref` 与 `updated_at`，不携带歌词正文，客户端 SHOULD 收到后重新 `GET /api/v1/lyrics?track_ref=` 拉取并替换本地歌词视图。
 
 ### 4.4 WS 与无状态 REST 的操作边界
 
@@ -851,7 +854,11 @@ Room create/PATCH/list/get 的错误合同：
 | `DELETE /api/v1/media/cache/{track_ref}` | `media_admin` | 手动清理单条缓存 |
 | `POST /api/v1/media/cache/prune` | `media_admin` | `{unused_days:N}`（非负整数，`N=0` 清空）；跳过下载中条目，返回 `{evicted,freed_bytes}` |
 | `GET /api/v1/cover/{track_ref}` | — | 公开统一封面代理，Cache-Control 30 天（`public, max-age=2592000`） |
-| `GET /api/v1/lyrics?track_ref=` | `listener` | `{type:"lrc",lrc,tlrc?}`；Provider 无能力时 501 `not_supported` |
+| `GET /api/v1/lyrics?track_ref=` | `listener` | 查询歌词：原生 Provider 透传；非原生来源自动匹配并持久化，见 6.2.5 |
+| `GET /api/v1/lyrics/search?q=&track_ref=&provider=&limit=` | `requester` | 跨 `LyricsProvider` 候选曲目检索，见 6.2.5 |
+| `PUT /api/v1/lyrics` | `requester` | `{track_ref,mode,...}`；mode 为 `manual`/`custom`/`none`/`offset`，见 6.2.5 |
+| `DELETE /api/v1/lyrics?track_ref=&rematch=` | `requester` | 清除歌词映射；`rematch=true` 时同步重匹配并返回结果，见 6.2.5 |
+| `GET /api/v1/lyrics/mappings?q=&mode=&limit=&offset=` | `media_admin` | 分页列出全站歌词映射摘要（不含正文），见 6.2.5 |
 | `GET /stream/v1/{track_ref}?ticket=` | 持票 | 统一出流；支持 HTTP Range |
 
 **封面代理（两个端点，均免认证，供 `<img>` 直引）**：`cover_url` 的不变量是一律为服务端代理路径（源站可能需要 Referer 等头，如 B 站图床无 Referer 403）。曲目封面为 `/api/v1/cover/{track_ref}`；**实体封面**（艺人/专辑/歌单，无 TrackRef）为 `/api/v1/cover/ext/{token}`——token 由服务端在搜索/钻取响应序列化时签发（`base64url(provider\nurl).base64url(HMAC-SHA256)`，密钥派生自 `secret_key`），客户端无法伪造目标 URL，不是 url 透传开放代理。搜索与实体钻取响应中的 `cover_url` 在序列化层统一改写，Client 无需自行判断源站。
@@ -960,7 +967,7 @@ Content-Type: application/json
 {"tracks":[{"track_ref":"qq:mid","title":"新歌","artist":"歌手","duration_ms":215000}],"total":100}
 ```
 
-`GET /api/v1/providers/{id}/similar` 是独立的一次性检索，不建立 `TrackSource`、不维护 chained source 的 seed/seen 状态。`track` 是该 Provider 作用域内的裸曲目 ID；NCM 用服务端配置凭据调用 `/simi/song`。成功返回 `{"tracks":[...]}`，曲目形状与封面代理规则同上。缺少 `track`、非法 `limit` 为 400 `bad_request`；Provider 不存在为 404 `not_found`；未实现 `provider.SimilarQuerier` 或明确返回 `provider.ErrNotSupported` 时沿用歌词能力缺席映射，返回 501 `not_supported`；其它上游错误返回 502 `provider_error`。
+`GET /api/v1/providers/{id}/similar` 是独立的一次性检索，不建立 `TrackSource`、不维护 chained source 的 seed/seen 状态。`track` 是该 Provider 作用域内的裸曲目 ID；NCM 用服务端配置凭据调用 `/simi/song`。成功返回 `{"tracks":[...]}`，曲目形状与封面代理规则同上。缺少 `track`、非法 `limit` 为 400 `bad_request`；Provider 不存在为 404 `not_found`；未实现 `provider.SimilarQuerier` 或明确返回 `provider.ErrNotSupported` 时沿用统一的能力缺席映射，返回 501 `not_supported`；其它上游错误返回 502 `provider_error`。
 
 配置 `cache_auto_prune_days` 控制自动按龄清理：默认 `0`（关闭）；正整数时每 6 小时清理超过该天数未访问的缓存，正在下载的条目跳过。
 
@@ -979,6 +986,86 @@ Client 可在 `provider` 与 `entity_id` 同时存在时调用 `GET /api/v1/sear
 服务端按 `registry.All()` 的 Provider ID 稳定升序聚合。每个 Provider 内，先按声明顺序加入静态 `SourceCatalog.RadioSources()` 中 `Finite && Arg == ""` 的无参有限实例，再按返回顺序加入 `RadioSourceCatalogLister.RadioSourceCatalog()` 的具体实例；lister 原始封面统一经 `proxiedEntityCover` 改写。模板参数静态源（如 `top:top_id`、`fav:media_id`、`playlist:playlist_id`）、无限流（`fm`/`simi`/`heart`）及房间级通用 `playlist:<id>` 均不进入聚合目录。单个 Provider 的 lister 失败只记日志并跳过该 Provider 的全部条目，不使聚合端点 5xx，其它 Provider 保持可用。
 
 Provider 作用域端点 `GET /api/v1/providers/{id}/radio-catalog` 继续提供静态 `capabilities.radio_sources` 之外的动态目录：Provider 不存在为 404，未实现 `provider.RadioSourceCatalogLister` 为 501 `not_supported`，上游失败为 502。当前 lister 实现：qq 以 `/top/get_category` 枚举榜单全集，映射为 `top:<id>` 并携带 `front_pic_url` 封面；bili 固定枚举匿名、无封面的 `ranking:music`（音乐区排行榜）、`ranking:kichiku`（鬼畜区排行榜）、`ranking:all`（全站排行榜）。相关有限源还包括 ncm `newsong`（`/personalized/newsong` 匿名内联曲目）与 qq `newsong`；bili 排行榜曲目由 `/region-ranking` 匿名物化（免 WBI，top ~100）。
+
+#### 6.2.5 歌词查询、自动匹配与映射管理合同
+
+歌词接口按来源分两条路径，统一返回 `lyrics.Result`：
+
+```json
+{
+  "type": "lrc",
+  "lrc": "[00:12.00]今天我 寒夜里看雪飘过",
+  "tlrc": "[00:12.00]...",
+  "meta": {
+    "source": "auto",
+    "editable": true,
+    "offset_ms": -500,
+    "matched_track_ref": "ncm:347230",
+    "matched_provider": "ncm",
+    "matched_title": "海阔天空",
+    "matched_artist": "Beyond",
+    "matched_duration_ms": 326000,
+    "suggested_query": "海阔天空 Beyond",
+    "updated_by": "principal-1",
+    "updated_at": 1730000000000
+  }
+}
+```
+
+`type` 为 `"lrc"` 或 `"none"`；`lrc` 恒存在（`type="none"` 时为空串）；`tlrc` 为可选译文。`meta` 描述来源与匹配状态，值为空的可选字段省略。
+
+**原生透传。** Provider 实现 `provider.LyricsProvider`（当前 ncm、qq）时，`GET /api/v1/lyrics` 直接透传其歌词：`type` 缺省 `"lrc"`，`meta.source="native"`、`meta.editable=false`、`meta.offset_ms=0`，匹配字段为空。原生来源不接受任何歌词写操作——`PUT`/`DELETE` 返回 400 `bad_request`。上游失败或无可用歌词返回 502 `provider_error`。
+
+**非原生来源的映射状态机。** 未实现 `LyricsProvider` 的来源（bili、local 等）使用持久化映射表 `track_lyrics_mappings`，每曲至多一条，`mode` 为：
+
+| mode | 触发 | 对外投影 |
+|---|---|---|
+| `auto` | 自动匹配成功 | `type="lrc"`，`meta.source="auto"` |
+| `manual` | `PUT` mode=`manual` 人工绑定 | `type="lrc"`，`meta.source="manual"` |
+| `custom` | `PUT` mode=`custom` 自定义文本 | `type="lrc"`，`meta.source="custom"` |
+| `none` | `PUT` mode=`none` 标记无歌词 | `type="none"`，`meta.source="none"`，永久停止自动匹配 |
+| `miss` | 自动匹配失败的负缓存 | `type="none"`，`meta.source="unmatched"` |
+
+`GET /api/v1/lyrics` 的查询顺序：先读有效映射（`miss` 在 24 小时 TTL 内同样视为命中）；未命中时触发受 singleflight 保护的自动匹配——读取来源曲目元数据，用清洗后的标题/歌手在全部 `LyricsProvider` 上并发搜索，按 Provider 优先级（ncm > qq > 其余按 ID 字典序）轮询交错候选并校验歌词可用性，成功写 `auto`、失败写 `miss`（24 小时后允许重试）。落库前会二次检查，飞行中的自动匹配绝不覆盖并发写入的 `manual`/`custom`/`none`。所有非原生结果的 `meta.editable=true`，并带 `meta.suggested_query` 供人工检索参考。
+
+**时间偏移由服务端统一施加。** 返回前服务端对 `lrc`/`tlrc` 的所有时间标签重算：`offset_ms > 0` 延后歌词（时间戳加偏移），`offset_ms < 0` 提前歌词（时间戳减偏移并收敛到 0 下限）；原文内嵌的 `[offset:X]` 标签会被吸收并移除（标准 LRC 的正 X 语义为提前，与外部 `offset_ms` 方向相反，服务端负责换算）。客户端 MUST NOT 再叠加自身偏移。`offset_ms` 合法区间为 `[-600000, 600000]`，越界返回 400 `bad_request`。
+
+**写操作（`PUT /api/v1/lyrics`，`requester`）。** body 为 `{track_ref, mode, matched_track_ref?, lrc?, tlrc?, offset_ms?}`：
+
+| mode | 约束 |
+|---|---|
+| `manual` | `matched_track_ref` 必填且目标 Provider 实现 `LyricsProvider`（否则 400）；服务端立即拉取并校验歌词，失败 502；`offset_ms` 可选，缺省 0 |
+| `custom` | `lrc` 非空且须含至少一个合法时间标签；`lrc` 与 `tlrc` 各自上限 256 KiB，否则 400；`offset_ms` 可选，缺省 0 |
+| `none` | 无额外字段；记录 `none` 并永久跳过自动匹配 |
+| `offset` | `offset_ms` 必须显式提供（`0` 合法）；仅更新已有 `auto`/`manual`/`custom` 映射，无可用映射时 404 `not_found` |
+
+成功返回更新后的 `lyrics.Result`（`offset` 模式下 LRC 已按新偏移重算），审计 `lyrics.update`，并向正在播放该曲目的房间广播 `lyrics.changed`（4.3）。
+
+**删除与重匹配（`DELETE /api/v1/lyrics?track_ref=&rematch=`，`requester`）。** 删除来源曲目的映射。`rematch` 接受 `true`/`1`（忽略大小写）：缺省或 `false` 时返回 `{"ok":true,"track_ref":"..."}`；`true` 时立即同步重跑自动匹配并返回 `lyrics.Result`（可能再次落 `miss`）。两种情况都会审计 `lyrics.delete` 并广播 `lyrics.changed`。
+
+**候选检索（`GET /api/v1/lyrics/search`，`requester`）。** 参数 `q`、`track_ref` 至少一个：`q` 为空时服务端用 `track_ref` 读取来源曲目并生成清洗查询（曲目不存在 404，非法 ref 400）。`provider` 缺省或 `all`（忽略大小写）聚合全部 `LyricsProvider`；指定单个 Provider 时必须已注册且实现歌词能力，否则 400。`limit` 缺省 15、必须是正整数、上限 30（超出收敛到 30）。响应：
+
+```json
+{
+  "query": "海阔天空 Beyond",
+  "providers": ["ncm", "qq"],
+  "candidates": [
+    {
+      "track_ref": "ncm:347230",
+      "provider": "ncm",
+      "title": "海阔天空",
+      "artist": "Beyond",
+      "album": "乐与怒",
+      "duration_ms": 326000,
+      "cover_url": "/api/v1/cover/ncm:347230"
+    }
+  ]
+}
+```
+
+`providers` 恒为数组（无可用 Provider 时 `[]`）；`candidates` 对空为 `[]` 而非 `null`；跨源结果按上述 Provider 优先级轮流交错并去重，保留各源内部相关性顺序。聚合搜索时单源失败只记日志不报错；指定单源时错误透传（502 `provider_error`）。`cover_url` 与歌曲搜索一致，一律改写为 `/api/v1/cover/{track_ref}` 代理路径。
+
+**映射列表（`GET /api/v1/lyrics/mappings`，`media_admin`）。** 参数：`q` 对来源与匹配的 track_ref、标题、歌手做大小写不敏感模糊过滤；`mode` 可选 `auto|manual|custom|none|miss`（其它值 400）；`limit` 缺省 50、上限 200；`offset` 缺省 0、必须非负。响应 `{"mappings":[...],"total":N,"limit":N,"offset":N}`，按 `updated_at` 倒序。每个条目只含摘要，不含歌词正文：`source_track_ref`、`source_title`、`source_artist`、`mode`、`matched_track_ref`、`matched_provider`、`matched_title`、`matched_artist`、`matched_duration_ms`、`has_tlrc`、`offset_ms`、`updated_by`、`updated_at`、`expires_at`（仅 `miss` 负缓存非零）。
 
 ### 6.3 无状态 Room 合同（合同 A）
 
@@ -1124,7 +1211,7 @@ WS 错误仍使用 `{"type":"error","ref":"...","data":{"code","message"}}`；RE
 | `idempotency_conflict` | 409 | 同一幂等 key 与操作被用于不同请求 body |
 | `request_in_progress` | 409 | 同一幂等请求尚未完成；Client 可稍后重试 |
 | `provider_error` | 502 | Provider 调用失败（附诊断 message） |
-| `not_supported` | 501 | Provider 未实现可选能力（当前用于歌词） |
+| `not_supported` | 501 | Provider 未实现可选能力（当前用于相似曲目查询与动态电台源目录） |
 | `internal` | 500 | 服务端内部错误 |
 | `rate_limited` | 429 | WS 连接命令桶（30 条/秒、突发 60）耗尽并断开，或同一来源 IP 的管理员口令/Room guest credential 错误探测超过窗口阈值 |
 
