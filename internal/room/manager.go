@@ -3,6 +3,7 @@ package room
 import (
 	"context"
 	"errors"
+	"sync"
 
 	"github.com/youwenqwq/yuzu-jukebox/internal/auth"
 	"github.com/youwenqwq/yuzu-jukebox/internal/cache"
@@ -21,9 +22,11 @@ type Manager struct {
 	reg     *provider.Registry
 	codeKey []byte
 
-	ctx     context.Context // actor 生命周期绑定进程，而非任何请求
-	rooms   map[string]*Room
-	cancels map[string]context.CancelFunc
+	ctx             context.Context // actor 生命周期绑定进程，而非任何请求
+	mu              sync.RWMutex
+	rooms           map[string]*Room
+	cancels         map[string]context.CancelFunc
+	lyricsPrewarmer LyricsPrewarmer
 }
 
 func NewManager(ctx context.Context, st *store.Store, authm *auth.Manager, c *cache.Cache, reg *provider.Registry, codeKey []byte) *Manager {
@@ -32,6 +35,31 @@ func NewManager(ctx context.Context, st *store.Store, authm *auth.Manager, c *ca
 		rooms: map[string]*Room{}, cancels: map[string]context.CancelFunc{},
 	}
 }
+
+// SetLyricsPrewarmer 配置异步歌词预热器，并同步应用到所有已启动与后续新建的房间。
+func (m *Manager) SetLyricsPrewarmer(p LyricsPrewarmer) {
+	m.mu.Lock()
+	m.lyricsPrewarmer = p
+	rooms := make([]*Room, 0, len(m.rooms))
+	for _, r := range m.rooms {
+		rooms = append(rooms, r)
+	}
+	m.mu.Unlock()
+	for _, r := range rooms {
+		r.SetLyricsPrewarmer(p)
+	}
+}
+
+// BroadcastLyricsChanged 向所有正在播放 trackRef 的房间广播 lyrics.changed。
+func (m *Manager) BroadcastLyricsChanged(trackRef string, updatedAt int64) {
+	if trackRef == "" {
+		return
+	}
+	for _, r := range m.List() {
+		r.BroadcastLyricsChanged(trackRef, updatedAt)
+	}
+}
+
 func (m *Manager) ValidateAccessConfig(config AccessConfig) error {
 	return ValidateAccessConfig(config, len(m.codeKey) > 0)
 }
@@ -55,24 +83,36 @@ func (m *Manager) Spawn(row store.Room) *Room {
 
 func (m *Manager) spawn(row store.Room) *Room {
 	r := newPersistentRoom(row, m.codeKey, m.st, m.authm, m.cache, m.reg)
-	m.rooms[row.ID] = r
 	rctx, cancel := context.WithCancel(m.ctx)
+	m.mu.Lock()
+	if m.lyricsPrewarmer != nil {
+		r.SetLyricsPrewarmer(m.lyricsPrewarmer)
+	}
+	m.rooms[row.ID] = r
 	m.cancels[row.ID] = cancel
+	m.mu.Unlock()
 	go r.Run(rctx)
 	return r
 }
 
 // Delete 停止并移除房间 actor（DB 清理由调用方负责）。
 func (m *Manager) Delete(id string) {
-	if cancel, ok := m.cancels[id]; ok {
-		cancel()
+	m.mu.Lock()
+	cancel, ok := m.cancels[id]
+	if ok {
 		delete(m.cancels, id)
 	}
 	delete(m.rooms, id)
+	m.mu.Unlock()
+	if ok {
+		cancel()
+	}
 }
 
 func (m *Manager) Get(id string) (*Room, error) {
+	m.mu.RLock()
 	r, ok := m.rooms[id]
+	m.mu.RUnlock()
 	if !ok {
 		return nil, ErrRoomNotFound
 	}
@@ -93,8 +133,9 @@ type DirectoryRoom struct {
 
 // Directory 汇总各房间 actor 的实时非敏感摘要。
 func (m *Manager) Directory() []DirectoryRoom {
-	out := make([]DirectoryRoom, 0, len(m.rooms))
-	for _, r := range m.rooms {
+	rooms := m.List()
+	out := make([]DirectoryRoom, 0, len(rooms))
+	for _, r := range rooms {
 		snapshot, err := r.DirectorySnapshot()
 		if err != nil {
 			continue
@@ -111,9 +152,11 @@ func (m *Manager) Directory() []DirectoryRoom {
 }
 
 func (m *Manager) List() []*Room {
+	m.mu.RLock()
 	out := make([]*Room, 0, len(m.rooms))
 	for _, r := range m.rooms {
 		out = append(out, r)
 	}
+	m.mu.RUnlock()
 	return out
 }

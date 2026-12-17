@@ -18,6 +18,7 @@ import (
 	"github.com/youwenqwq/yuzu-jukebox/internal/cache"
 	"github.com/youwenqwq/yuzu-jukebox/internal/control"
 	"github.com/youwenqwq/yuzu-jukebox/internal/coverurl"
+	"github.com/youwenqwq/yuzu-jukebox/internal/lyrics"
 	"github.com/youwenqwq/yuzu-jukebox/internal/provider"
 	"github.com/youwenqwq/yuzu-jukebox/internal/provider/local"
 	"github.com/youwenqwq/yuzu-jukebox/internal/room"
@@ -36,6 +37,7 @@ type Server struct {
 	cache        *cache.Cache
 	controls     *control.Service
 	ws           *wsapi.Server
+	lyricsSvc    *lyrics.Service
 
 	oidc        *auth.OIDCValidator // nil = OIDC 未启用
 	oidcRoleMap map[string][]string
@@ -59,6 +61,13 @@ func (s *Server) SetCoverSecret(secret []byte) { s.coverSigner = coverurl.New(se
 // SetPlaylistCoverDir 配置自建歌单封面的文件目录。
 func (s *Server) SetPlaylistCoverDir(dir string) { s.playlistCoverDir = dir }
 
+// SetLyricsService 注入与房间预热共享的歌词服务（共享 singleflight）。
+func (s *Server) SetLyricsService(svc *lyrics.Service) {
+	if svc != nil {
+		s.lyricsSvc = svc
+	}
+}
+
 func NewServer(
 	st *store.Store,
 	authm *auth.Manager,
@@ -78,7 +87,8 @@ func NewServer(
 	return &Server{
 		st: st, authm: authm, integrations: integrations, bindings: bindings,
 		rooms: rooms, reg: reg, local: lp, cache: c, controls: controls, ws: ws,
-		oidc: oidc, oidcRoleMap: oidcRoleMap,
+		lyricsSvc: lyrics.NewService(st, reg),
+		oidc:      oidc, oidcRoleMap: oidcRoleMap,
 		coverDirectDefault: coverDirectDefault, maxUploadBytes: maxUploadBytes,
 	}
 }
@@ -174,7 +184,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/cover/{ref}", s.cover)
 	mux.HandleFunc("GET /api/v1/cover/ext/{token}", s.coverExt)
 	mux.HandleFunc("GET /api/v1/cover/playlist/{id}", s.playlistCover)
-	mux.HandleFunc("GET /api/v1/lyrics", s.lyrics)
+	mux.HandleFunc("GET /api/v1/lyrics", s.getLyrics)
+	mux.HandleFunc("GET /api/v1/lyrics/search", s.searchLyrics)
+	mux.HandleFunc("PUT /api/v1/lyrics", s.updateLyrics)
+	mux.HandleFunc("DELETE /api/v1/lyrics", s.deleteLyrics)
+	mux.HandleFunc("GET /api/v1/lyrics/mappings", s.listLyricsMappings)
 	mux.HandleFunc("GET /api/v1/players", s.listPlayers)
 	mux.HandleFunc("POST /api/v1/players", s.createPlayer)
 	mux.HandleFunc("GET /api/v1/players/{id}", s.getPlayer)

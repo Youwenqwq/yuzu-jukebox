@@ -13,6 +13,7 @@ import (
 	"errors"
 	"log"
 	"net/url"
+	"sync"
 	"time"
 
 	"github.com/youwenqwq/yuzu-jukebox/internal/auth"
@@ -20,6 +21,11 @@ import (
 	"github.com/youwenqwq/yuzu-jukebox/internal/provider"
 	"github.com/youwenqwq/yuzu-jukebox/internal/store"
 )
+
+// LyricsPrewarmer 异步歌词预热抽象（由 lyrics.Service 实现，避免包环依赖）。
+type LyricsPrewarmer interface {
+	Prewarm(ctx context.Context, track provider.Track)
+}
 
 // ClientConn 是房间对 WS 客户端的抽象（由 wsapi 实现，避免包环依赖）。
 type ClientConn interface {
@@ -178,6 +184,7 @@ const (
 	actDirectorySnapshot
 	actSnapshot
 	actEntryTicket
+	actLyricsChanged
 )
 
 type action struct {
@@ -192,6 +199,7 @@ type action struct {
 	posMs      int64
 	timerID    uint64
 	ref        string
+	updatedAt  int64
 	generation uint64
 	err        error
 	clientID   string
@@ -266,6 +274,9 @@ type Room struct {
 	cache *cache.Cache
 	reg   *provider.Registry
 
+	prewarmerMu sync.RWMutex
+	prewarmer   LyricsPrewarmer
+
 	inbound chan action
 	done    chan struct{} // Run 退出时关闭，阻断后续调用
 }
@@ -304,6 +315,41 @@ func newPersistentRoom(row store.Room, codeKey []byte, st *store.Store, authm *a
 
 // PolicyRaw 当前策略 JSON（供 REST 展示）。
 func (r *Room) PolicyRaw() string { return r.policyRaw }
+
+// SetLyricsPrewarmer 配置异步歌词预热器（可在 Room 启动前后安全调用）。
+func (r *Room) SetLyricsPrewarmer(p LyricsPrewarmer) {
+	r.prewarmerMu.Lock()
+	r.prewarmer = p
+	r.prewarmerMu.Unlock()
+}
+
+func (r *Room) lyricsPrewarmer() LyricsPrewarmer {
+	r.prewarmerMu.RLock()
+	p := r.prewarmer
+	r.prewarmerMu.RUnlock()
+	return p
+}
+
+// BroadcastLyricsChanged 通知房间 actor：若当前正在播放 trackRef，则向
+// InterestPlayback 订阅者广播 lyrics.changed。非阻塞投递，房间已关闭时直接忽略。
+func (r *Room) BroadcastLyricsChanged(trackRef string, updatedAt int64) {
+	if trackRef == "" {
+		return
+	}
+	a := action{kind: actLyricsChanged, ref: trackRef, updatedAt: updatedAt}
+	select {
+	case r.inbound <- a:
+	case <-r.done:
+	default:
+		timer := time.NewTimer(50 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case r.inbound <- a:
+		case <-r.done:
+		case <-timer.C:
+		}
+	}
+}
 
 // CheckAccessCredential validates the credential required to enter this Room.
 func (r *Room) CheckAccessCredential(credential string) bool {
@@ -914,6 +960,29 @@ func (r *Room) Run(ctx context.Context) {
 		}(rep, id, playedMs, totalMs, principalID, target, roomID)
 	}
 
+	// prewarmLyrics 异步触发歌词预热；绝不阻塞房间 actor 循环或就绪门控。
+	prewarmLyrics := func(entry QueueEntry) {
+		p := r.lyricsPrewarmer()
+		if p == nil || entry.TrackRef == "" || ctx.Err() != nil {
+			return
+		}
+		tr := provider.Track{
+			Ref:          provider.TrackRef(entry.TrackRef),
+			Title:        entry.Title,
+			Artist:       entry.Artist,
+			Album:        entry.Album,
+			DurationMs:   entry.DurationMs,
+			CoverURL:     entry.CoverURL,
+			SourceURL:    entry.SourceURL,
+			Contributors: entry.Contributors,
+		}
+		go func() {
+			pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			defer cancel()
+			p.Prewarm(pctx, tr)
+		}()
+	}
+
 	// startPlayback 只在音频就绪后建立时间线，提前量从此刻开始计算。
 	startPlayback := func(next QueueEntry) {
 		startPending = nil
@@ -927,8 +996,11 @@ func (r *Room) Run(ctx context.Context) {
 		}
 		scheduleEnd()
 		broadcast(InterestPlayback, playbackMsg)
-		if r.cache != nil && len(queue) > 0 {
-			go r.cache.Prefetch(provider.TrackRef(queue[0].TrackRef))
+		if len(queue) > 0 {
+			if r.cache != nil {
+				go r.cache.Prefetch(provider.TrackRef(queue[0].TrackRef))
+			}
+			prewarmLyrics(queue[0])
 		}
 		if radio != nil && len(queue) < 3 {
 			refill(false, "")
@@ -936,6 +1008,7 @@ func (r *Room) Run(ctx context.Context) {
 	}
 
 	startTrack := func(next QueueEntry) {
+		prewarmLyrics(next)
 		ref := provider.TrackRef(next.TrackRef)
 		if r.cache == nil || r.cache.Lookup(ctx, ref) != "" {
 			startPlayback(next)
@@ -1279,9 +1352,12 @@ func (r *Room) Run(ctx context.Context) {
 					if err := advance(""); err != nil {
 						log.Printf("room %s: auto-advance after add: %v", r.ID, err)
 					}
-				} else if wasEmpty && r.cache != nil {
-					// 追加前队列为空：新条目即队首候补，预热缓存。
-					go r.cache.Prefetch(provider.TrackRef(queue[0].TrackRef))
+				} else if wasEmpty && len(queue) > 0 {
+					// 追加前队列为空：新条目即队首候补，预热音频缓存与歌词。
+					if r.cache != nil {
+						go r.cache.Prefetch(provider.TrackRef(queue[0].TrackRef))
+					}
+					prewarmLyrics(queue[0])
 				}
 				a.result <- nil
 
@@ -1494,6 +1570,19 @@ func (r *Room) Run(ctx context.Context) {
 				policy = p
 				r.policyRaw = a.policyRaw
 				a.result <- nil
+
+			case actLyricsChanged:
+				if playback != nil && playback.Current != nil && playback.Current.TrackRef == a.ref {
+					broadcast(InterestPlayback, func(ClientConn) any {
+						return map[string]any{
+							"type": "lyrics.changed",
+							"data": map[string]any{
+								"track_ref":  a.ref,
+								"updated_at": a.updatedAt,
+							},
+						}
+					})
+				}
 			}
 		}
 	}
