@@ -37,6 +37,13 @@ var (
 	shuffle        = flag.Bool("shuffle", false, "radio: shuffle mode")
 	once           = flag.Bool("once", false, "radio: play through once, no loop")
 	limit          = flag.Int("limit", 50, "pagination limit")
+	lyricsRaw      = flag.Bool("raw", false, "lyrics get: output raw LRC text")
+	lyricsOffsetMs = flag.Int64("offset-ms", 0, "lyrics bind/custom: timestamp offset in milliseconds")
+	lyricsTLRCFile = flag.String("tlrc-file", "", "lyrics custom: path to translated LRC file")
+	lyricsRematch  = flag.Bool("rematch", false, "lyrics reset: immediately re-run automatic matching")
+	lyricsQuery    = flag.String("q", "", "lyrics list: filter query")
+	lyricsMode     = flag.String("mode", "", "lyrics list: filter mode (auto|manual|custom|none|miss)")
+	lyricsOffset   = flag.Int("offset", 0, "lyrics list: pagination offset")
 
 	helpWanted bool
 )
@@ -947,6 +954,159 @@ member_player_volume 允许同 Room 的 Integration actor 调节 headless output
 				return cmdQRLogin(args[0])
 			},
 		},
+		"lyrics get": {
+			usage: "lyrics get <track_ref> [-raw]",
+			desc:  "查看曲目歌词与元信息",
+			detail: `获取指定曲目的歌词元信息（来源/可编辑性/匹配曲目/偏移/行数/是否有译文）。
+对无原生歌词能力的来源（如 bili/local），服务端会自动跨平台匹配并缓存结果。
+
+  -raw   输出完整 LRC 文本而非元信息摘要
+
+需要 listener 角色（任意已认证身份）。
+
+示例：
+  yuzu-cli lyrics get bili:BV1xx411c7mD
+  yuzu-cli lyrics get ncm:347230 -raw`,
+			run: func(args []string) error {
+				if len(args) < 1 {
+					return errUsage("lyrics get")
+				}
+				return withCtx(func(ctx context.Context) error { return cmdLyricsGet(ctx, args[0]) })
+			},
+		},
+		"lyrics search": {
+			usage: "lyrics search <query> [-provider all|ncm|qq] [-limit 15]",
+			desc:  "跨平台搜索歌词候选曲目",
+			detail: `在具备歌词能力的 Provider 上搜索候选曲目，打印序号、平台、track_ref、曲名、歌手与时长。
+返回的 track_ref 可用于 lyrics bind 人工绑定。
+
+  -provider   搜索源（默认 all，可指定 ncm/qq 等单个平台）
+  -limit      最大候选数（默认 15，服务端上限 30）
+
+需要 requester 角色（访客默认拥有）。
+
+示例：
+  yuzu-cli lyrics search "海阔天空 Beyond"
+  yuzu-cli lyrics search "海阔天空" -provider ncm -limit 10`,
+			run: func(args []string) error {
+				if len(args) < 1 {
+					return errUsage("lyrics search")
+				}
+				return withCtx(func(ctx context.Context) error {
+					return cmdLyricsSearch(ctx, strings.Join(args, " "))
+				})
+			},
+		},
+		"lyrics bind": {
+			usage: "lyrics bind <track_ref> <matched_track_ref> [-offset-ms 0]",
+			desc:  "人工绑定非原生曲目的歌词来源",
+			detail: `将无原生歌词的曲目（如 bili/local）人工绑定到指定歌词平台的曲目，
+后续播放与查询均使用该匹配结果，并向正在播放该曲目的房间广播 lyrics.changed。
+
+  -offset-ms   时间轴偏移毫秒数（正数延迟歌词，负数提前歌词，范围 [-600000, 600000]）
+
+需要 requester 角色。
+
+示例：
+  yuzu-cli lyrics bind bili:BV1xx411c7mD ncm:347230 -offset-ms -500`,
+			run: func(args []string) error {
+				if len(args) < 2 {
+					return errUsage("lyrics bind")
+				}
+				return withCtx(func(ctx context.Context) error {
+					return cmdLyricsBind(ctx, args[0], args[1])
+				})
+			},
+		},
+		"lyrics custom": {
+			usage: "lyrics custom <track_ref> <lrc_file> [-tlrc-file <path>] [-offset-ms 0]",
+			desc:  "从本地 .lrc 文件导入自定义歌词",
+			detail: `读取本地 .lrc 文件写入指定非原生曲目的自定义歌词映射（单份文本上限 256 KiB）。
+
+  -tlrc-file   可选译文 .lrc 文件路径
+  -offset-ms   时间轴偏移毫秒数（正数延迟歌词，负数提前歌词，范围 [-600000, 600000]）
+
+需要 requester 角色。
+
+示例：
+  yuzu-cli lyrics custom local:track-1 ./song.lrc -tlrc-file ./song_zh.lrc -offset-ms 200`,
+			run: func(args []string) error {
+				if len(args) < 2 {
+					return errUsage("lyrics custom")
+				}
+				return withCtx(func(ctx context.Context) error {
+					return cmdLyricsCustom(ctx, args[0], args[1])
+				})
+			},
+		},
+		"lyrics offset": {
+			usage: "lyrics offset <track_ref> <offset_ms>",
+			desc:  "调整已有歌词映射的时间轴偏移",
+			detail: `修改已有 auto/manual/custom 歌词映射的偏移毫秒数（正数延迟歌词，负数提前歌词，范围 [-600000, 600000]）。
+服务端在返回 LRC/TLRC 时统一重算时间戳，客户端无需二次偏移。
+
+需要 requester 角色。
+
+示例：
+  yuzu-cli lyrics offset bili:BV1xx411c7mD 800
+  yuzu-cli lyrics offset bili:BV1xx411c7mD -500`,
+			run: func(args []string) error {
+				if len(args) < 2 {
+					return errUsage("lyrics offset")
+				}
+				ms, err := strconv.ParseInt(args[1], 10, 64)
+				if err != nil {
+					return fmt.Errorf("invalid offset_ms %q: %w", args[1], err)
+				}
+				return withCtx(func(ctx context.Context) error {
+					return cmdLyricsOffset(ctx, args[0], ms)
+				})
+			},
+		},
+		"lyrics none": {
+			usage: "lyrics none <track_ref>",
+			desc:  "标记曲目无歌词（永久禁用自动匹配）",
+			detail: `将指定非原生曲目标记为无歌词/纯音乐，永久跳过后续自动匹配；
+若需恢复自动匹配，可执行 lyrics reset <track_ref>。
+
+需要 requester 角色。`,
+			run: func(args []string) error {
+				if len(args) < 1 {
+					return errUsage("lyrics none")
+				}
+				return withCtx(func(ctx context.Context) error { return cmdLyricsNone(ctx, args[0]) })
+			},
+		},
+		"lyrics reset": {
+			usage: "lyrics reset <track_ref> [-rematch]",
+			desc:  "重置并清除曲目的歌词映射",
+			detail: `清除指定非原生曲目的已保存歌词映射；下次查询时将重新尝试自动匹配。
+
+  -rematch   清除后立即同步重新执行一次自动匹配并输出结果
+
+需要 requester 角色。`,
+			run: func(args []string) error {
+				if len(args) < 1 {
+					return errUsage("lyrics reset")
+				}
+				return withCtx(func(ctx context.Context) error { return cmdLyricsReset(ctx, args[0]) })
+			},
+		},
+		"lyrics list": {
+			usage: "lyrics list [-q <关键词>] [-mode auto|manual|custom|none|miss] [-limit 50] [-offset 0]",
+			desc:  "列出全站歌词映射摘要",
+			detail: `分页列出全站已持久化的非原生曲目歌词映射（不含歌词正文）。
+
+  -q        模糊过滤（匹配 source/matched 的 track_ref、曲名、歌手）
+  -mode     按模式过滤（auto / manual / custom / none / miss）
+  -limit    每页条数（默认 50，上限 200）
+  -offset   分页偏移量（默认 0）
+
+需要 media_admin 角色。`,
+			run: func(args []string) error {
+				return withCtx(cmdLyricsList)
+			},
+		},
 	}
 }
 
@@ -966,6 +1126,7 @@ var groupMeta = map[string]struct {
 	"provider":    {"Provider 与凭据管理", "list"},
 	"media":       {"媒体与缓存", ""},
 	"player":      {"播放端管理", "list"},
+	"lyrics":      {"歌词查询、搜索、绑定与映射管理", ""},
 }
 
 // groupChildren 收集某组的全部子命令名（排序）。
@@ -1020,18 +1181,31 @@ func main() {
 
 // parseFlagsAnywhere 允许 flag 出现在子命令前后任意位置。
 // 带值 flag 消费下一个参数；布尔 flag 不消费（由 flag 包的 IsBoolFlag 判定）。
+// 负数位置参数（如 lyrics offset bili:BV1xx -500）与 "--" 之后的参数保留为位置参数。
 func parseFlagsAnywhere() []string {
+	positional, help, err := parseFlagsFrom(os.Args[1:], flag.CommandLine)
+	if err != nil {
+		os.Exit(2)
+	}
+	helpWanted = help
+	return positional
+}
+
+func parseFlagsFrom(args []string, fs *flag.FlagSet) ([]string, bool, error) {
 	var positional, flagArgs []string
-	args := os.Args[1:]
+	var help bool
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
+		case a == "--":
+			positional = append(positional, args[i+1:]...)
+			i = len(args)
 		case a == "-h" || a == "--help" || a == "-help":
-			helpWanted = true
-		case strings.HasPrefix(a, "-"):
+			help = true
+		case strings.HasPrefix(a, "-") && a != "-" && !isSignedInt(a):
 			flagArgs = append(flagArgs, a)
 			name := strings.TrimLeft(a, "-")
-			if !strings.Contains(name, "=") && !isBoolFlag(name) && i+1 < len(args) {
+			if !strings.Contains(name, "=") && !isBoolFlagIn(fs, name) && i+1 < len(args) {
 				i++
 				flagArgs = append(flagArgs, args[i])
 			}
@@ -1039,15 +1213,23 @@ func parseFlagsAnywhere() []string {
 			positional = append(positional, a)
 		}
 	}
-	if err := flag.CommandLine.Parse(flagArgs); err != nil {
-		os.Exit(2)
+	if err := fs.Parse(flagArgs); err != nil {
+		return nil, help, err
 	}
-	return positional
+	return positional, help, nil
 }
 
-// isBoolFlag 判断已注册 flag 是否为布尔型（布尔 flag 不带值参数）。
-func isBoolFlag(name string) bool {
-	f := flag.CommandLine.Lookup(name)
+func isSignedInt(s string) bool {
+	if len(s) < 2 || s[0] != '-' {
+		return false
+	}
+	_, err := strconv.ParseInt(s, 10, 64)
+	return err == nil
+}
+
+// isBoolFlagIn 判断已注册 flag 是否为布尔型（布尔 flag 不带值参数）。
+func isBoolFlagIn(fs *flag.FlagSet, name string) bool {
+	f := fs.Lookup(name)
 	if f == nil {
 		return false
 	}

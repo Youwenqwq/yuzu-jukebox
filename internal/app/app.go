@@ -19,6 +19,7 @@ import (
 	"github.com/youwenqwq/yuzu-jukebox/internal/coverurl"
 	"github.com/youwenqwq/yuzu-jukebox/internal/credmon"
 	"github.com/youwenqwq/yuzu-jukebox/internal/httpapi"
+	"github.com/youwenqwq/yuzu-jukebox/internal/lyrics"
 	"github.com/youwenqwq/yuzu-jukebox/internal/plsync"
 	"github.com/youwenqwq/yuzu-jukebox/internal/provider"
 	"github.com/youwenqwq/yuzu-jukebox/internal/provider/bili"
@@ -74,8 +75,10 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 	}
 
 	c := cache.New(cfg.CacheDir, cfg.CacheMaxBytes, cfg.Cache.MaxObjectBytes, st, reg)
+	lyricsSvc := lyrics.NewService(st, reg)
 
 	rooms := room.NewManager(ctx, st, authm, c, reg, key)
+	rooms.SetLyricsPrewarmer(lyricsSvc)
 	if err := rooms.Load(); err != nil {
 		return nil, err
 	}
@@ -98,6 +101,7 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 
 	ws := wsapi.NewServer(authm, playerAuth, controls, st)
 	api := httpapi.NewServer(st, authm, integrations, bindings, rooms, reg, lp, c, controls, ws, oidcValidator, cfg.OIDC.RoleMapping, cfg.NCM.CoverDirect, cfg.Media.MaxUploadBytes)
+	api.SetLyricsService(lyricsSvc)
 	api.SetCoverSecret(key)
 	api.SetPlaylistCoverDir(filepath.Join(cfg.MediaDir, "playlist_covers"))
 

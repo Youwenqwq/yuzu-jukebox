@@ -206,34 +206,6 @@ func (s *Server) proxiedSearchResults(providerID string, results []provider.Sear
 	}
 }
 
-// lyrics 歌词端点。LyricsProvider 是可选接口，provider 未实现时 501。
-func (s *Server) lyrics(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireRole(w, r, auth.RoleListener); !ok {
-		return
-	}
-	ref := provider.TrackRef(r.URL.Query().Get("track_ref"))
-	if ref == "" {
-		writeErr(w, http.StatusBadRequest, "bad_request", "track_ref required")
-		return
-	}
-	p, _, err := s.reg.ForRef(ref)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
-		return
-	}
-	lp, ok := p.(provider.LyricsProvider)
-	if !ok {
-		writeErr(w, http.StatusNotImplemented, "not_supported", "provider has no lyrics capability")
-		return
-	}
-	l, err := lp.Lyrics(r.Context(), ref)
-	if err != nil {
-		s.providerError(w, r, "fetch provider lyrics", err)
-		return
-	}
-	writeJSON(w, http.StatusOK, l)
-}
-
 // trackStreamTicket 为任意有效曲目签发短期拉流票据，供非房间播放客户端
 // （如将 Yuzu 作为云曲库的本地播放器插件）直接拉取 /stream/v1/{ref}。
 func (s *Server) trackStreamTicket(w http.ResponseWriter, r *http.Request) {
